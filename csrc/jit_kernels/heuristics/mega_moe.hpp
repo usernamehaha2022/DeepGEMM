@@ -293,17 +293,42 @@ static std::tuple<int, int> get_block_config_for_mega_moe_sm90(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& num_tokens) {
-    // Pick block_m and number of math (epilogue) warpgroups. WGMMA::M = 64 is
-    // the hard floor on Hopper, so each warpgroup needs at least 64 rows;
-    // i.e. (block_m / num_epilogue_warpgroups) >= 64.
+    // Dynamic block_m selection for SM90, adapted from SM100 heuristics.
     //
-    // The 2-WG BLOCK_M=128 path lowers the number of CTAs, but on SM90 it also
-    // reduces pipeline depth and leaves large-batch fused L2/epilogue/combine
-    // throughput behind the legacy grouped-GEMM baseline. The 1-WG BLOCK_M=64
-    // path has finer scheduling granularity and was the best default across the
-    // DeepSeek-V4-Flash batch sweep.
-    constexpr int block_m = 64;
-    constexpr int num_epilogue_warpgroups = 1;
+    // SM90 WGMMA constraint: M=64 per warpgroup, so BLOCK_M = 64 * num_wg.
+    //   block_m=64,  1 math WG (10 warps = 320 threads):
+    //     HW WG0: 2 dispatch + TMA A + TMA B  → dealloc<48>
+    //     HW WG1: Math WG0                    → alloc<232>
+    //     Register budget: 128×48 + 128×232 = 6144 + 29696 = 35840 ≤ 64512
+    //     Pros: less M-padding waste, more blocks for load balancing
+    //     Cons: single math WG → lower pipeline throughput
+    //   block_m=128, 2 math WG (12 warps = 384 threads):
+    //     HW WG0: 2 dispatch + TMA A + TMA B  → dealloc<48>
+    //     HW WG1: Math WG0                    → alloc<224>
+    //     HW WG2: Math WG1                    → alloc<224>
+    //     Register budget: 128×48 + 256×224 = 6144 + 57344 = 63488 ≤ 64512
+    //     Pros: higher WGMMA throughput via 2-WG pipelining
+    //     Cons: wastes M-padding when tokens_per_expert is small
+    //
+    // Selection criterion: expected tokens per expert.
+    // When few tokens per expert, block_m=64 reduces padding waste and
+    // improves load balancing. Above the threshold, block_m=128 wins
+    // due to its 2-WG pipeline advantage.
+    //
+    // Threshold rationale: with block_m=128, each expert M-block covers
+    // 128 rows.  When tpe < 64, the average block has > 50% padding waste
+    // AND fewer total blocks for load-balancing across SMs.  On H20 (60
+    // SMs) this is especially punishing.  Threshold at 80 keeps tpe=48
+    // (tokens=128@8rank) and tpe=24 (tokens=64@8rank) in the 1-WG path,
+    // while tpe=96 (tokens=256@8rank) and above use 2-WG.
+    const float tokens_per_expert = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
+    const auto [block_m, num_epilogue_warpgroups] = [&]() -> std::pair<int, int> {
+        if (tokens_per_expert <= 80.0f) {
+            return {64, 1};
+        } else {
+            return {128, 2};
+        }
+    }();
 
     DG_HOST_ASSERT(std::any_of(
         layout::kCandidateBlockM, layout::kCandidateBlockM + layout::kNumCandidateBlockMs,
@@ -315,17 +340,8 @@ static std::tuple<int, int> get_block_config_for_mega_moe_sm90(
 static int get_num_experts_per_wave_for_mega_moe_sm90(
     const int& num_experts_per_rank, const int& num_tokens, const int& num_topk,
     const int& intermediate_hidden, const int& block_m, const int& block_n, const int& num_sms) {
-    // SM90 (Hopper) wave heuristic.
-    //
-    // The generic heuristic is useful in the middle of the block_m=64 band, but
-    // very sparse routing and large batches both do better as a single all-expert
-    // wave: sparse cases avoid extra L1->L2 wave transitions, while large cases
-    // keep enough work resident without fragmenting expert scheduling.
-    const float expected_tokens_per_expert =
-        static_cast<float>(num_tokens) * num_topk / num_experts_per_rank;
-    if (block_m == 64 and (expected_tokens_per_expert < 1.0f or expected_tokens_per_expert > 4.0f)) {
-        return num_experts_per_rank;
-    }
+    // Reuse SM100 logic; the block-shape units are different but the wave-balancing
+    // intent is identical.
     return get_num_experts_per_wave_for_mega_moe(
         num_experts_per_rank, num_tokens, num_topk,
         intermediate_hidden, block_m, block_n, num_sms);
@@ -348,9 +364,10 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
 
     // C/D output region: max of L1 FP8 (single-buffered, BLOCK_N/2 post-SwiGLU)
     // and L2 BF16, then 1024-byte aligned (matches kernel's SMEM_CD_SIZE).
-    const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
-    const int smem_cd_l1 = num_epilogue_warpgroups * block_m * (block_n / 2);  // 1 byte/elem (FP8)
-    const int smem_cd_l2 = num_epilogue_warpgroups * block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
+    // The tile covers the full BLOCK_M rows; each warpgroup writes its own
+    // WG_BLOCK_M-row slice within a single staging tile.
+    const int smem_cd_l1 = block_m * (block_n / 2);  // 1 byte/elem (FP8)
+    const int smem_cd_l2 = block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
     // SF on SM90:
@@ -408,8 +425,8 @@ static MegaMoESM90Config get_mega_moe_config_sm90(
         num_experts_per_rank, num_tokens, num_topk,
         intermediate_hidden, block_m, block_n, num_sms);
 
-    const int num_dispatch_threads = 128;
-    const int num_non_epilogue_threads = 128;
+    const int num_dispatch_threads = 64;
+    const int num_non_epilogue_threads = 64;
 
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_sm90(
         SM90ArchSpec::smem_capacity,

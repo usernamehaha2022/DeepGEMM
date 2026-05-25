@@ -42,10 +42,45 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+# Suppress DeepEP's duplicate-NCCL-runtime check (pip NCCL vs system NCCL)
+os.environ.setdefault('EP_SUPPRESS_NCCL_CHECK', '1')
+
 import deep_gemm
 from deep_gemm.utils import per_token_cast_to_fp8
+from deep_gemm.utils.math import align, per_block_cast_to_fp8
 from deep_gemm.utils.dist import dist_print, init_dist, uneven_all_gather
-from deep_gemm.testing import calc_diff, get_arch_major
+from deep_gemm.testing import bench_kineto, calc_diff, get_arch_major
+
+
+# ----------------------------------------------------------------------------
+# Baseline: non-overlapped DeepEP dispatch + DeepGEMM GEMM + SwiGLU + combine
+# ----------------------------------------------------------------------------
+
+def import_baseline():
+    """Try to load DeepEP and tilelang for the non-overlapped baseline."""
+    deep_ep_mod, tilelang_ops, tilelang_bench = None, None, None
+    is_loaded = False
+    # noinspection PyBroadException
+    try:
+        import deep_ep as _dep
+        import importlib.util
+        from tilelang.profiler.bench import do_bench
+        spec = importlib.util.spec_from_file_location(
+            'tilelang_ops',
+            os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                         '..', 'third-party', 'tilelang_ops', '__init__.py'))
+        _ops = importlib.util.module_from_spec(spec)
+        sys.modules['tilelang_ops'] = _ops
+        spec.loader.exec_module(_ops)
+        deep_ep_mod = _dep
+        tilelang_ops = _ops
+        tilelang_bench = do_bench
+        is_loaded = True
+    except Exception as ex:
+        dist_print(f'Baseline deps not available: {ex}, skip baseline benchmarking',
+                   once_in_node=True)
+        dist_print(once_in_node=True)
+    return deep_ep_mod, tilelang_ops, tilelang_bench, is_loaded
 
 
 # ----------------------------------------------------------------------------
@@ -277,7 +312,6 @@ def _run_scenario(
         topk_w.masked_fill_(topk_idx < 0, 0)
 
     # Quantize x to FP8 with per-128 K float SF (SM90 format)
-    # Quantize x to FP8 with per-128 K float SF (SM90 format)
     x_fp8, x_sf = per_token_cast_to_fp8(x_bf, use_ue8m0=False, gran_k=128,
                                         use_packed_ue8m0=False)
     # Quantize weights with block (128, 128) — matches DeepSeekV4FlashFp8 / DeepEP.
@@ -450,6 +484,376 @@ def _layer5_stress(num_ranks: int, num_tests: int) -> List[Tuple[str, Dict[str, 
 
 
 # ----------------------------------------------------------------------------
+# Benchmark runner (fused vs non-overlapped baseline)
+# ----------------------------------------------------------------------------
+
+def _run_benchmark(
+    rank_idx: int, num_ranks: int, group: dist.ProcessGroup,
+    args: argparse.Namespace,
+    deep_ep, tilelang_ops, tilelang_bench, is_baseline_loaded: bool,
+):
+    """Benchmark a single production-sized config (from CLI args)."""
+    num_max = args.num_max_tokens_per_rank
+    num_tokens = args.bench_tokens or num_max
+    hidden = args.hidden
+    intermediate_hidden = args.intermediate_hidden
+    num_experts = args.num_experts
+    num_topk = args.num_topk
+    num_experts_per_rank = num_experts // num_ranks
+    activation_clamp = args.activation_clamp
+    fast_math = bool(args.fast_math)
+
+    dist_print('', once_in_node=True)
+    dist_print('=' * 70, once_in_node=True)
+    dist_print('SM90 MegaMoE Performance Benchmark', once_in_node=True)
+    dist_print('=' * 70, once_in_node=True)
+    dist_print(f'  Ranks:         {num_ranks}', once_in_node=True)
+    dist_print(f'  Tokens:        {num_tokens}/{num_max}', once_in_node=True)
+    dist_print(f'  Hidden:        {hidden}', once_in_node=True)
+    dist_print(f'  Intermediate:  {intermediate_hidden}', once_in_node=True)
+    dist_print(f'  Experts:       {num_topk}/{num_experts} (local: {num_experts_per_rank})',
+               once_in_node=True)
+    dist_print(f'  Baseline:      {"loaded" if is_baseline_loaded else "skipped"}',
+               once_in_node=True)
+    dist_print('', once_in_node=True)
+
+    torch.manual_seed(rank_idx * 1000 + 42)
+    random.seed(rank_idx * 1000 + 42)
+
+    # ---- Create inputs -------------------------------------------------------
+    x_bf = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+    l1_bf = torch.randn(
+        (num_experts_per_rank, intermediate_hidden * 2, hidden),
+        dtype=torch.bfloat16, device='cuda') * 0.05
+    l2_bf = torch.randn(
+        (num_experts_per_rank, hidden, intermediate_hidden),
+        dtype=torch.bfloat16, device='cuda') * 0.05
+    scores = torch.randn((num_tokens, num_experts), dtype=torch.float, device='cuda')
+    topk_w, topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)
+
+    x_fp8, x_sf = per_token_cast_to_fp8(x_bf, use_ue8m0=False, gran_k=128,
+                                         use_packed_ue8m0=False)
+    l1_w_fp8, l1_w_sf = _quantize_grouped_fp8_block_128_128(l1_bf)
+    l2_w_fp8, l2_w_sf = _quantize_grouped_fp8_block_128_128(l2_bf)
+    transformed_l1, transformed_l2 = deep_gemm.transform_weights_for_mega_moe_sm90(
+        (l1_w_fp8, l1_w_sf), (l2_w_fp8, l2_w_sf)
+    )
+
+    # ---- Symm buffer ---------------------------------------------------------
+    buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+        group, num_experts, num_max, num_topk, hidden, intermediate_hidden,
+    )
+    cum_stats = torch.zeros(num_experts_per_rank, dtype=torch.int, device='cuda')
+
+    # ---- Fused kernel --------------------------------------------------------
+    def run_fused():
+        buffer.x[:num_tokens].copy_(x_fp8)
+        buffer.x_sf[:num_tokens].copy_(x_sf)
+        buffer.topk_idx[:num_tokens].copy_(topk_idx)
+        buffer.topk_weights[:num_tokens].copy_(topk_w)
+        y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.fp8_mega_moe(
+            y, transformed_l1, transformed_l2, buffer,
+            cumulative_local_expert_recv_stats=cum_stats,
+            recipe=(128, 128, 128),
+            activation='swiglu',
+            activation_clamp=activation_clamp if math.isfinite(activation_clamp) else None,
+            fast_math=fast_math,
+        )
+        return y
+
+    # ---- Baseline (DeepEP dispatch -> GEMM -> SwiGLU -> GEMM -> combine) --------
+    ep_buffer = None
+    l1_w_gemm, l2_w_gemm = None, None
+    cum_stats_baseline = torch.zeros(num_experts_per_rank, dtype=torch.int, device='cuda')
+    if is_baseline_loaded:
+        alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
+        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+        ep_buffer = deep_ep.ElasticBuffer(
+            group,
+            num_max_tokens_per_rank=num_max, hidden=hidden,
+            num_topk=num_topk, use_fp8_dispatch=True,
+            explicitly_destroy=True,
+            allow_multiple_reduction=False,
+            num_gpu_timeout_secs=10, num_cpu_timeout_secs=30,
+        )
+        # Block-quantized weights for standalone m_grouped GEMM
+        l1_w_gemm = (torch.empty_like(l1_bf, dtype=torch.float8_e4m3fn),
+                     torch.empty((num_experts_per_rank,
+                                  align(intermediate_hidden * 2, 128) // 128,
+                                  align(hidden, 128) // 128),
+                                 dtype=torch.float, device='cuda'))
+        l2_w_gemm = (torch.empty_like(l2_bf, dtype=torch.float8_e4m3fn),
+                     torch.empty((num_experts_per_rank,
+                                  align(hidden, 128) // 128,
+                                  align(intermediate_hidden, 128) // 128),
+                                 dtype=torch.float, device='cuda'))
+        for i in range(num_experts_per_rank):
+            l1_w_gemm[0][i], l1_w_gemm[1][i] = per_block_cast_to_fp8(
+                l1_bf[i], use_ue8m0=False, gran_k=128)
+            l2_w_gemm[0][i], l2_w_gemm[1][i] = per_block_cast_to_fp8(
+                l2_bf[i], use_ue8m0=False, gran_k=128)
+
+    def run_baseline():
+        recv_x, _, recv_topk_weights, handle, _ = ep_buffer.dispatch(
+            (x_fp8, x_sf), topk_idx=topk_idx, topk_weights=topk_w,
+            cumulative_local_expert_recv_stats=cum_stats_baseline,
+            num_experts=num_experts, expert_alignment=alignment,
+            do_cpu_sync=False, do_handle_copy=False,
+            do_expand=True, use_tma_aligned_col_major_sf=True,
+        )
+        n = recv_x[0].size(0)
+        l1_y = torch.empty((n, intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            recv_x, l1_w_gemm, l1_y, handle.psum_num_recv_tokens_per_expert,
+            use_psum_layout=True, disable_ue8m0_cast=True)
+        l1_y = tilelang_ops.swiglu_apply_weight_to_fp8(
+            x=l1_y,
+            topk_weights=recv_topk_weights,
+            avail_tokens=handle.psum_num_recv_tokens_per_expert[-1],
+            num_per_channels=128,
+            use_col_major_scales=True,
+            round_scale=True,
+            ue8m0_scale=False,
+            output_bf16=False,
+            clamp_value=activation_clamp,
+            fast_math=fast_math,
+        )
+        l2_y = torch.empty((n, hidden), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            l1_y, l2_w_gemm, l2_y, handle.psum_num_recv_tokens_per_expert,
+            use_psum_layout=True, disable_ue8m0_cast=True)
+        return ep_buffer.combine(l2_y, handle=handle)[0], cum_stats_baseline
+
+    def run_baseline_phased():
+        """Like run_baseline but returns per-phase CUDA-event timings (ms)."""
+        s = torch.cuda.current_stream()
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(6)]
+
+        events[0].record(s)  # --- dispatch start ---
+        recv_x, _, recv_topk_weights, handle, _ = ep_buffer.dispatch(
+            (x_fp8, x_sf), topk_idx=topk_idx, topk_weights=topk_w,
+            cumulative_local_expert_recv_stats=cum_stats_baseline,
+            num_experts=num_experts, expert_alignment=alignment,
+            do_cpu_sync=False, do_handle_copy=False,
+            do_expand=True, use_tma_aligned_col_major_sf=True,
+        )
+        events[1].record(s)  # --- L1 GEMM start ---
+        n = recv_x[0].size(0)
+        l1_y = torch.empty((n, intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            recv_x, l1_w_gemm, l1_y, handle.psum_num_recv_tokens_per_expert,
+            use_psum_layout=True, disable_ue8m0_cast=True)
+        events[2].record(s)  # --- SwiGLU start ---
+        l1_y = tilelang_ops.swiglu_apply_weight_to_fp8(
+            x=l1_y,
+            topk_weights=recv_topk_weights,
+            avail_tokens=handle.psum_num_recv_tokens_per_expert[-1],
+            num_per_channels=128,
+            use_col_major_scales=True,
+            round_scale=True,
+            ue8m0_scale=False,
+            output_bf16=False,
+            clamp_value=activation_clamp,
+            fast_math=fast_math,
+        )
+        events[3].record(s)  # --- L2 GEMM start ---
+        l2_y = torch.empty((n, hidden), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            l1_y, l2_w_gemm, l2_y, handle.psum_num_recv_tokens_per_expert,
+            use_psum_layout=True, disable_ue8m0_cast=True)
+        events[4].record(s)  # --- combine start ---
+        result = ep_buffer.combine(l2_y, handle=handle)[0]
+        events[5].record(s)  # --- end ---
+
+        s.synchronize()
+        names = ['dispatch', 'L1_GEMM', 'SwiGLU+FP8', 'L2_GEMM', 'combine']
+        times = {names[i]: events[i].elapsed_time(events[i+1]) for i in range(5)}
+        times['total'] = events[0].elapsed_time(events[5])
+        return result, cum_stats_baseline, times
+
+    # ---- Benchmark -----------------------------------------------------------
+    t_fused = bench_kineto(
+        run_fused, 'mega_moe',
+        barrier=lambda: dist.barrier(),
+        trace_path=None if not args.dump_profile_traces
+            else f'{args.dump_profile_traces}/sm90_mega_moe_rank{rank_idx}.json')
+
+    t_baseline = 0
+    if is_baseline_loaded:
+        t_baseline = tilelang_bench(
+            run_baseline, _n_warmup=5, _n_repeat=1,
+            backend='cudagraph', return_mode='median') / 1e3
+
+    # ---- Legacy per-phase breakdown ------------------------------------------
+    if is_baseline_loaded:
+        # Warmup
+        for _ in range(3):
+            run_baseline_phased()
+        # Measure (average of 5 runs)
+        n_runs = 5
+        phase_sums = {}
+        for _ in range(n_runs):
+            _, _, times = run_baseline_phased()
+            for k, v in times.items():
+                phase_sums[k] = phase_sums.get(k, 0.0) + v
+        phase_avg = {k: v / n_runs for k, v in phase_sums.items()}
+        total_ms = phase_avg['total']
+        dist_print('', once_in_node=True)
+        dist_print('Legacy Per-Phase Breakdown (avg of 5 runs):', once_in_node=True)
+        dist_print(f'  {"Phase":<14s}  {"Time(us)":>10s}  {"Pct":>6s}', once_in_node=True)
+        dist_print(f'  {"-----":<14s}  {"---------":>10s}  {"---":>6s}', once_in_node=True)
+        for phase in ['dispatch', 'L1_GEMM', 'SwiGLU+FP8', 'L2_GEMM', 'combine']:
+            t_ms = phase_avg[phase]
+            pct = t_ms / total_ms * 100 if total_ms > 0 else 0
+            dist_print(f'  {phase:<14s}  {t_ms * 1000:10.0f}  {pct:5.1f}%', once_in_node=True)
+        dist_print(f'  {"total":<14s}  {total_ms * 1000:10.0f}  100.0%', once_in_node=True)
+        gemm_ms = phase_avg['L1_GEMM'] + phase_avg['L2_GEMM']
+        non_gemm_ms = total_ms - gemm_ms
+        dist_print(f'  Non-GEMM overhead: {non_gemm_ms * 1000:.0f} us '
+                   f'({non_gemm_ms / total_ms * 100:.1f}% of total)', once_in_node=True)
+        dist_print('', once_in_node=True)
+
+    # ---- Metrics -------------------------------------------------------------
+    gathered_topk_idx = uneven_all_gather(topk_idx, group=group)
+    gathered_topk_idx[
+        (gathered_topk_idx < rank_idx * num_experts_per_rank) |
+        (gathered_topk_idx >= (rank_idx + 1) * num_experts_per_rank)
+    ] = -1
+    num_recv_tokens = (gathered_topk_idx != -1).sum().item()
+    safe_div = lambda a, b: float('nan') if b == 0 else a / b
+
+    tflops = safe_div(
+        2 * num_recv_tokens * (hidden * intermediate_hidden * 3) / 1e12,
+        t_fused)
+
+    num_touched_experts = torch.unique(gathered_topk_idx.flatten()).numel() - 1
+    num_hbm_bytes = (
+        num_touched_experts * intermediate_hidden * 2 * hidden +
+        num_touched_experts * hidden * intermediate_hidden +
+        num_recv_tokens * hidden +
+        num_recv_tokens * intermediate_hidden +
+        num_recv_tokens * intermediate_hidden +
+        num_recv_tokens * hidden * 2
+    )
+    hbm_gbs = safe_div(num_hbm_bytes / 1e9, t_fused)
+    num_nvlink_bytes = num_recv_tokens * hidden * 3
+    nvlink_gbs = safe_div(num_nvlink_bytes / 1e9, t_fused)
+    t_reduction = num_tokens * hidden * 2 * (1 + num_topk) / 6.5e12
+    approx_factor = t_fused / (t_fused - t_reduction) if t_fused > t_reduction else 1.0
+
+    dist_print(
+        f'  Rank {rank_idx:2d}/{num_ranks} | '
+        f'{tflops:4.0f} TFLOPS | '
+        f'overlap: '
+        f'{tflops * approx_factor:4.0f} TFLOPS, '
+        f'HBM {hbm_gbs * approx_factor:4.0f} GB/s, '
+        f'NVL {nvlink_gbs * approx_factor:3.0f} GB/s | '
+        f'{t_fused * 1e6:6.0f} us | '
+        f'recv_tokens: {num_recv_tokens} | '
+        f'{safe_div(t_baseline, t_fused):.2f}x legacy')
+
+    # ---- Token sweep ---------------------------------------------------------
+    if args.sweep_tokens:
+        dist_print('', once_in_node=True)
+        dist_print('Token Sweep:', once_in_node=True)
+        header = f'  {"Tokens":>8s}  {"Fused(us)":>10s}  {"TFLOPS":>8s}  {"HBM GB/s":>10s}'
+        if is_baseline_loaded:
+            header += f'  {"Legacy(us)":>10s}  {"Speedup":>8s}'
+        dist_print(header, once_in_node=True)
+        sep = f'  {"------":>8s}  {"---------":>10s}  {"------":>8s}  {"--------":>10s}'
+        if is_baseline_loaded:
+            sep += f'  {"---------":>10s}  {"-------":>8s}'
+        dist_print(sep, once_in_node=True)
+
+        for n_tok in [1, 16, 64, 128, 256, 512, 1024, 2048, 4096, 8192]:
+            if n_tok > num_max:
+                break
+            torch.manual_seed(rank_idx + 99)
+            random.seed(rank_idx + 99)
+
+            x_bf_s = torch.randn((n_tok, hidden), dtype=torch.bfloat16, device='cuda')
+            scores_s = torch.randn((n_tok, num_experts), dtype=torch.float, device='cuda')
+            topk_w_s, topk_i_s = torch.topk(scores_s, num_topk, dim=-1, largest=True, sorted=False)
+            x_fp8_s, x_sf_s = per_token_cast_to_fp8(
+                x_bf_s, use_ue8m0=False, gran_k=128, use_packed_ue8m0=False)
+
+            def sweep_fn(_n=n_tok, _xfp8=x_fp8_s, _xsf=x_sf_s, _ti=topk_i_s, _tw=topk_w_s):
+                buffer.x[:_n].copy_(_xfp8)
+                buffer.x_sf[:_n].copy_(_xsf)
+                buffer.topk_idx[:_n].copy_(_ti)
+                buffer.topk_weights[:_n].copy_(_tw)
+                y_s = torch.empty((_n, hidden), dtype=torch.bfloat16, device='cuda')
+                stats_s = torch.zeros(num_experts_per_rank, dtype=torch.int, device='cuda')
+                deep_gemm.fp8_mega_moe(
+                    y_s, transformed_l1, transformed_l2, buffer,
+                    cumulative_local_expert_recv_stats=stats_s,
+                    recipe=(128, 128, 128),
+                    activation='swiglu',
+                    activation_clamp=activation_clamp if math.isfinite(activation_clamp) else None,
+                    fast_math=fast_math)
+                return y_s
+
+            t = bench_kineto(sweep_fn, 'mega_moe', barrier=lambda: dist.barrier())
+
+            t_bl = 0
+            if is_baseline_loaded:
+                _cum_bl = torch.zeros(num_experts_per_rank, dtype=torch.int, device='cuda')
+                def sweep_bl(_xfp8=x_fp8_s, _xsf=x_sf_s, _ti=topk_i_s, _tw=topk_w_s, _cum=_cum_bl):
+                    recv_x, _, recv_tw, handle, _ = ep_buffer.dispatch(
+                        (_xfp8, _xsf), topk_idx=_ti, topk_weights=_tw,
+                        cumulative_local_expert_recv_stats=_cum,
+                        num_experts=num_experts, expert_alignment=alignment,
+                        do_cpu_sync=False, do_handle_copy=False,
+                        do_expand=True, use_tma_aligned_col_major_sf=True)
+                    n = recv_x[0].size(0)
+                    l1y = torch.empty((n, intermediate_hidden * 2), dtype=torch.bfloat16, device='cuda')
+                    deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+                        recv_x, l1_w_gemm, l1y, handle.psum_num_recv_tokens_per_expert,
+                        use_psum_layout=True, disable_ue8m0_cast=True)
+                    l1y = tilelang_ops.swiglu_apply_weight_to_fp8(
+                        x=l1y, topk_weights=recv_tw,
+                        avail_tokens=handle.psum_num_recv_tokens_per_expert[-1],
+                        num_per_channels=128, use_col_major_scales=True,
+                        round_scale=True, ue8m0_scale=False,
+                        output_bf16=False, clamp_value=activation_clamp, fast_math=fast_math)
+                    l2y = torch.empty((n, hidden), dtype=torch.bfloat16, device='cuda')
+                    deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+                        l1y, l2_w_gemm, l2y, handle.psum_num_recv_tokens_per_expert,
+                        use_psum_layout=True, disable_ue8m0_cast=True)
+                    return ep_buffer.combine(l2y, handle=handle)[0]
+                try:
+                    t_bl = tilelang_bench(
+                        sweep_bl, _n_warmup=5, _n_repeat=1,
+                        backend='cudagraph', return_mode='median') / 1e3
+                except Exception:
+                    t_bl = 0
+
+            gathered = uneven_all_gather(topk_i_s, group=group)
+            gathered[(gathered < rank_idx * num_experts_per_rank) |
+                     (gathered >= (rank_idx + 1) * num_experts_per_rank)] = -1
+            n_recv = (gathered != -1).sum().item()
+            tfl = 2 * n_recv * hidden * intermediate_hidden * 3 / 1e12 / t if t > 0 else 0
+            n_touched = max(torch.unique(gathered.flatten()).numel() - 1, 1)
+            hbm = (n_touched * intermediate_hidden * 2 * hidden +
+                   n_touched * hidden * intermediate_hidden +
+                   n_recv * hidden + n_recv * intermediate_hidden * 2 +
+                   n_recv * hidden * 2) / 1e9 / t if t > 0 else 0
+
+            line = f'  {n_tok:8d}  {t * 1e6:10.0f}  {tfl:8.0f}  {hbm:10.0f}'
+            if is_baseline_loaded:
+                speedup = t_bl / t if t > 0 and t_bl > 0 else 0
+                line += f'  {t_bl * 1e6:10.0f}  {speedup:8.2f}x'
+            dist_print(line, once_in_node=True)
+
+    # ---- Cleanup -------------------------------------------------------------
+    buffer.destroy()
+    if ep_buffer is not None:
+        ep_buffer.destroy()
+    dist.barrier()
+
+
+# ----------------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------------
 
@@ -463,54 +867,82 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         dist.destroy_process_group()
         return
 
-    diff_tol = args.diff_tol
-    layers: List[Tuple[str, Dict[str, Any]]] = []
+    num_iters = getattr(args, 'iter', 1) or 1
 
-    if 1 in args.layers:
-        layers += _layer1_smoke()
-    if 2 in args.layers:
-        layers += _layer2_heuristic_branches(num_ranks)
-    if 3 in args.layers:
-        layers += _layer3_shape_sweep(num_ranks)
-    if 4 in args.layers:
-        layers += _layer4_edges(num_ranks)
-    if 5 in args.layers:
-        layers += _layer5_stress(num_ranks, args.num_correctness_tests or 8)
+    for iteration in range(1, num_iters + 1):
+        if num_iters > 1:
+            dist_print('', once_in_node=True)
+            dist_print(f'{"=" * 70}', once_in_node=True)
+            dist_print(f'  Iteration {iteration}/{num_iters}', once_in_node=True)
+            dist_print(f'{"=" * 70}', once_in_node=True)
 
-    if args.filter:
-        layers = [(n, c) for n, c in layers if args.filter in n]
+        # ---- Correctness layers ----------------------------------------------
+        if not args.bench_only:
+            diff_tol = args.diff_tol
+            layers: List[Tuple[str, Dict[str, Any]]] = []
 
-    dist_print(f'SM90 MegaMoE test plan: {len(layers)} scenarios across '
-               f'layers {sorted(args.layers)} on {num_ranks} ranks',
-               once_in_node=True)
+            if 1 in args.layers:
+                layers += _layer1_smoke()
+            if 2 in args.layers:
+                layers += _layer2_heuristic_branches(num_ranks)
+            if 3 in args.layers:
+                layers += _layer3_shape_sweep(num_ranks)
+            if 4 in args.layers:
+                layers += _layer4_edges(num_ranks)
+            if 5 in args.layers:
+                layers += _layer5_stress(num_ranks, args.num_correctness_tests or 8)
 
-    failures: List[str] = []
-    for name, cfg in layers:
-        try:
-            _run_scenario(name, cfg, rank_idx, num_ranks, group, diff_tol)
-        except AssertionError as ex:
-            dist_print(f'  [{name}] FAIL: {ex}', once_in_node=True)
-            failures.append(name)
-            if args.fail_fast:
-                break
+            if args.filter:
+                layers = [(n, c) for n, c in layers if args.filter in n]
 
-    dist_print('', once_in_node=True)
-    if failures:
-        dist_print(f'FAILED {len(failures)}/{len(layers)} scenarios: {failures}',
-                   once_in_node=True)
-    else:
-        dist_print(f'PASSED all {len(layers)} scenarios', once_in_node=True)
+            dist_print(f'SM90 MegaMoE test plan: {len(layers)} scenarios across '
+                       f'layers {sorted(args.layers)} on {num_ranks} ranks',
+                       once_in_node=True)
 
-    dist.barrier()
+            failures: List[str] = []
+            for name, cfg in layers:
+                try:
+                    _run_scenario(name, cfg, rank_idx, num_ranks, group, diff_tol)
+                except AssertionError as ex:
+                    dist_print(f'  [{name}] FAIL: {ex}', once_in_node=True)
+                    failures.append(name)
+                    if args.fail_fast:
+                        break
+
+            dist_print('', once_in_node=True)
+            if failures:
+                dist_print(f'FAILED {len(failures)}/{len(layers)} scenarios: {failures}',
+                           once_in_node=True)
+            else:
+                dist_print(f'PASSED all {len(layers)} scenarios', once_in_node=True)
+
+            if failures:
+                dist.barrier()
+                dist.destroy_process_group()
+                sys.exit(1)
+
+        # ---- Benchmark -------------------------------------------------------
+        if not args.skip_bench:
+            deep_ep, tilelang_ops, tilelang_bench, is_baseline_loaded = (None, None, None, False)
+            if not args.skip_baseline:
+                deep_ep, tilelang_ops, tilelang_bench, is_baseline_loaded = import_baseline()
+
+            _run_benchmark(
+                rank_idx, num_ranks, group, args,
+                deep_ep, tilelang_ops, tilelang_bench, is_baseline_loaded,
+            )
+
+        dist.barrier()
+
     dist.destroy_process_group()
-    if failures:
-        sys.exit(1)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Layered SM90 MegaMoE tests')
     parser.add_argument('--num-processes', type=int, default=2,
                         help='Number of ranks to spawn (default: 2)')
+
+    # Correctness options
     parser.add_argument('--layers', type=int, nargs='+', default=[1, 2, 3, 4],
                         help='Which layers to run (1..5). Default: 1 2 3 4. '
                              'Layer 5 requires --num-correctness-tests.')
@@ -522,7 +954,76 @@ if __name__ == '__main__':
                         help='calc_diff tolerance (default: 0.07)')
     parser.add_argument('--fail-fast', action='store_true',
                         help='Stop on first failing scenario')
+
+    # Benchmark options
+    parser.add_argument('--bench-only', action='store_true',
+                        help='Skip correctness tests and run benchmark only')
+    parser.add_argument('--skip-bench', action='store_true',
+                        help='Skip benchmark entirely')
+    parser.add_argument('--skip-baseline', action='store_true',
+                        help='Skip non-overlapped baseline (DeepEP + GEMM + SwiGLU)')
+    parser.add_argument('--sweep-tokens', action='store_true',
+                        help='Run benchmark across different token counts')
+    parser.add_argument('--dump-profile-traces', type=str, default='',
+                        help='Directory to dump Chrome trace JSONs')
+
+    # Benchmark model config (also used when bench-only)
+    parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192,
+                        help='Max tokens per rank (default: 8192)')
+    parser.add_argument('--bench-tokens', type=int, default=None,
+                        help='Tokens for benchmark (default: num-max-tokens-per-rank)')
+    parser.add_argument('--hidden', type=int, default=7168,
+                        help='Hidden size (default: 7168)')
+    parser.add_argument('--intermediate-hidden', type=int, default=3072,
+                        help='Intermediate hidden size (default: 3072)')
+    parser.add_argument('--activation-clamp', type=float, default=10.0,
+                        help='Clamp value for activation (default: 10)')
+    parser.add_argument('--num-experts', type=int, default=256,
+                        help='Total experts (default: 256)')
+    parser.add_argument('--num-topk', type=int, default=6,
+                        help='Top-K expert selections (default: 6)')
+    parser.add_argument('--fast-math', type=int, default=1,
+                        help='Enable fast math (0 or 1, default: 1)')
+    parser.add_argument('--iter', type=int, default=1,
+                        help='Number of iterations to repeat the entire test (default: 1)')
     args = parser.parse_args()
 
-    np = args.num_processes
-    torch.multiprocessing.spawn(test, args=(np, args), nprocs=np)
+    if args.dump_profile_traces:
+        os.makedirs(args.dump_profile_traces, exist_ok=True)
+
+    # Support torchrun launch:
+    #   torchrun --nproc-per-node=4 tests/test_mega_moe_sm90.py --bench-only ...
+    #
+    # torchrun sets: WORLD_SIZE = total procs (nodes * nproc_per_node),
+    #                RANK = global rank, LOCAL_RANK = per-node rank.
+    # But init_dist() was written for torch.multiprocessing.spawn, where
+    # WORLD_SIZE means num_nodes (default 1) and RANK means node_rank
+    # (default 0).  It computes  world_size = num_nodes * num_local_ranks
+    # and  rank = node_rank * num_local_ranks + local_rank.
+    # To make init_dist() work under torchrun we must translate the env vars
+    # back to the convention it expects.
+    if 'LOCAL_RANK' in os.environ:
+        local_rank = int(os.environ['LOCAL_RANK'])
+        local_world_size = int(os.environ.get('LOCAL_WORLD_SIZE',
+                                              os.environ['WORLD_SIZE']))
+        total_world_size = int(os.environ['WORLD_SIZE'])
+        num_nodes = total_world_size // local_world_size
+
+        # Override env so init_dist() sees num_nodes / node_rank, not total.
+        global_rank = int(os.environ['RANK'])
+        os.environ['WORLD_SIZE'] = str(num_nodes)
+        os.environ['RANK'] = str(global_rank // local_world_size)
+
+        test(local_rank, local_world_size, args)
+    elif args.num_processes == 1:
+        # Single-rank direct mode: run in the main process without spawning.
+        # This is essential for NCU profiling (ncu cannot intercept child
+        # processes spawned by torch.multiprocessing.spawn):
+        #   ncu --section WarpStateStats --section SpeedOfLight \
+        #       -k "regex:sm90_fp8_mega_moe" --launch-skip 5 --launch-count 1 \
+        #       python tests/test_mega_moe_sm90.py --num-processes 1 --bench-only \
+        #       --num-experts 16 --bench-tokens 4096
+        test(0, 1, args)
+    else:
+        np = args.num_processes
+        torch.multiprocessing.spawn(test, args=(np, args), nprocs=np)

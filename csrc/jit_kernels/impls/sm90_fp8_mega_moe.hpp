@@ -1,6 +1,9 @@
 #pragma once
 
 #include <torch/python.h>
+#include <cstdlib>
+#include <string>
+
 #include "../../jit/compiler.hpp"
 #include "../../jit/kernel_runtime.hpp"
 #include "../../utils/exception.hpp"
@@ -67,8 +70,19 @@ public:
     };
 
     static std::string generate_impl(const Args& args) {
+        const char* dbg_env = std::getenv("DG_DEBUG_SCHED_TRACE");
+        const bool dbg_on = dbg_env != nullptr && std::string(dbg_env) != "0";
+        const char* prof_env = std::getenv("DG_PHASE_PROFILING");
+        const bool prof_on = prof_env != nullptr && std::string(prof_env) != "0";
         return fmt::format(R"(
-#include <deep_gemm/impls/sm90_fp8_mega_moe.cuh>
+// dynamic_blockm_tpe80 (bump to invalidate JIT cache when sm90_fp8_mega_moe.cuh changes)
+// Eliminate all vprintf calls that cause ptxas C7510 (WGMMA pipeline
+// serialization due to function call boundary):
+// 1. DG_DEVICE_ASSERT → trap-only (no printf)
+// 2. DG_NO_DEVICE_PRINTF → suppresses direct printf in barrier.cuh timeout path
+#define DG_DEVICE_ASSERT(cond) do {{ if (not (cond)) asm("trap;"); }} while (0)
+#define DG_NO_DEVICE_PRINTF
+{}{}#include <deep_gemm/impls/sm90_fp8_mega_moe.cuh>
 
 using namespace deep_gemm;
 
@@ -88,7 +102,8 @@ static void __instantiate_kernel() {{
         {}
     >);
 }};
-)",
+)", dbg_on ? "#define DG_DEBUG_SCHED_TRACE\n" : "",
+    prof_on ? "#define DG_PHASE_PROFILING\n" : "",
     args.num_max_tokens_per_rank,
     args.hidden, args.intermediate_hidden,
     args.num_experts, args.num_topk,
@@ -230,6 +245,97 @@ static void sm90_fp8_mega_moe(
     const auto code = SM90FP8MegaMoERuntime::generate(args);
     const auto runtime = compiler->build("sm90_fp8_mega_moe", code);
     SM90FP8MegaMoERuntime::launch(runtime, args);
+
+    // ---- Phase profiling readback ----
+    // Only triggers on a specific call number (env DG_PHASE_PROFILING=<N>,
+    // default N=1 meaning readback after the 1st call).  On call N-1 we zero
+    // the device array; on call N we sync the compute stream (NOT the whole
+    // device — cudaDeviceSynchronize would deadlock with NCCL streams) and
+    // print the single-invocation phase breakdown.
+    {
+        const char* prof_env = std::getenv("DG_PHASE_PROFILING");
+        if (prof_env != nullptr && std::string(prof_env) != "0") {
+            const int prof_target = std::max(1, std::atoi(prof_env));  // which call# to capture
+            static int prof_call_count = 0;
+            ++prof_call_count;
+
+            constexpr int kMaxSMs = 256;
+            constexpr int kNumPhaseSlots = 18;
+            CUdeviceptr d_ptr = 0;
+            size_t d_size = 0;
+
+            if (prof_call_count == prof_target - 1 && prof_target > 1) {
+                // Zero the array one call BEFORE the target so we capture a single invocation
+                if (get_global_symbol(runtime->library, "dg_phase_cycles", &d_ptr, &d_size)) {
+                    auto stream = at::cuda::getCurrentCUDAStream();
+                    cudaStreamSynchronize(stream);
+                    cudaMemset(reinterpret_cast<void*>(d_ptr), 0, d_size);
+                }
+            } else if (prof_call_count == prof_target) {
+                // Sync ONLY the compute stream (not the whole device — that deadlocks with NCCL)
+                auto stream = at::cuda::getCurrentCUDAStream();
+                cudaStreamSynchronize(stream);
+
+                if (get_global_symbol(runtime->library, "dg_phase_cycles", &d_ptr, &d_size)) {
+                    uint64_t host_cycles[kMaxSMs][kNumPhaseSlots] = {};
+                    DG_HOST_ASSERT(d_size == sizeof(host_cycles));
+                    cudaMemcpy(host_cycles, reinterpret_cast<void*>(d_ptr), d_size, cudaMemcpyDeviceToHost);
+
+                    // Aggregate across all SMs
+                    uint64_t totals[kNumPhaseSlots] = {};
+                    int active_sms = 0;
+                    for (int sm = 0; sm < num_sms; ++sm) {
+                        if (host_cycles[sm][0] > 0) {  // slot 0 = math total
+                            active_sms++;
+                            for (int s = 0; s < kNumPhaseSlots; ++s)
+                                totals[s] += host_cycles[sm][s];
+                        }
+                    }
+
+                    if (active_sms > 0) {
+                        static const char* slot_names[kNumPhaseSlots] = {
+                            /* 0 */ "math_total",
+                            /* 1 */ "loader_wait_dispatch",
+                            /* 2 */ "loader_wait_empty_bar",
+                            /* 3 */ "loader_tma_issue",
+                            /* 4 */ "math_wait_full_bar",
+                            /* 5 */ "math_l1_wgmma",
+                            /* 6 */ "math_l2_wgmma",
+                            /* 7 */ "math_sf_scaling",
+                            /* 8 */ "math_l1_epilogue",
+                            /* 9 */ "math_l2_epilogue",
+                            /*10 */ "math_combine",
+                            /*11 */ "math_nvlink_bar",
+                            /*12 */ "count_l1_blocks",
+                            /*13 */ "count_l2_blocks",
+                            /*14 */ "loader_total",
+                            /*15 */ "math_sf_read",
+                            /*16 */ "math_sched",
+                            /*17 */ "reserved_17",
+                        };
+
+                        printf("\n===== DG_PHASE_PROFILING (rank %d, call #%d, %d tokens, %d active SMs) =====\n",
+                               rank_idx, prof_call_count, num_tokens, active_sms);
+                        printf("%-25s %16s %16s %8s\n", "Phase", "Total cycles", "Avg/SM", "Pct");
+
+                        const double math_total = static_cast<double>(totals[0]);
+                        for (int s = 0; s < kNumPhaseSlots; ++s) {
+                            if (totals[s] == 0) continue;
+                            if (s == 12 || s == 13) {
+                                printf("%-25s %16lu %16lu %8s\n",
+                                       slot_names[s], totals[s], totals[s] / active_sms, "-");
+                            } else {
+                                double pct = math_total > 0 ? 100.0 * totals[s] / math_total : 0.0;
+                                printf("%-25s %16lu %16lu %7.1f%%\n",
+                                       slot_names[s], totals[s], totals[s] / active_sms, pct);
+                            }
+                        }
+                        printf("=================================================================\n\n");
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace deep_gemm

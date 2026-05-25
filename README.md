@@ -1,3 +1,51 @@
+# 安装依赖
+pip install tilelang
+pip install nvidia-nccl-cu12==2.30.4
+
+## 编译deepep-v2
+编译好了之后：
+export PYTHONPATH=$PYTHONPATH:/workspace/DeepEP/build/lib.linux-x86_64-cpython-312/
+cd deepgemm
+git submodule update --init --recursive
+
+测试：
+bash develop.sh
+python tests/test_mega_moe_sm90.py     --num-processes $n --num-experts 128 --hidden 3072     --bench-tokens 4096 --bench-only 
+
+输出：
+```
+======================================================================
+SM90 MegaMoE Performance Benchmark
+======================================================================
+  Ranks:         4
+  Tokens:        4096/8192
+  Hidden:        3072
+  Intermediate:  3072
+  Experts:       6/128 (local: 32)
+  Baseline:      loaded
+
+Warning: please use at least NVCC 12.9 for the best DeepGEMM performance
+Warning: please use at least NVCC 12.9 for the best DeepGEMM performance
+Warning: please use at least NVCC 12.9 for the best DeepGEMM performance
+Warning: please use at least NVCC 12.9 for the best DeepGEMM performance
+
+Legacy Per-Phase Breakdown (avg of 5 runs):
+  Phase             Time(us)     Pct
+  -----            ---------     ---
+  dispatch               351   12.9%
+  L1_GEMM                829   30.5%
+  SwiGLU+FP8             144    5.3%
+  L2_GEMM                417   15.3%
+  combine                975   35.9%
+  total                 2716  100.0%
+  Non-GEMM overhead: 1471 us (54.2% of total)
+
+  Rank  2/4 |  647 TFLOPS | overlap:  655 TFLOPS, HBM  606 GB/s, NVL 107 GB/s |   2142 us | recv_tokens: 24462 | 1.25x legacy
+  Rank  1/4 |  653 TFLOPS | overlap:  662 TFLOPS, HBM  609 GB/s, NVL 108 GB/s |   2136 us | recv_tokens: 24646 | 1.25x legacy
+  Rank  3/4 |  648 TFLOPS | overlap:  656 TFLOPS, HBM  608 GB/s, NVL 107 GB/s |   2135 us | recv_tokens: 24417 | 1.25x legacy
+  Rank  0/4 |  664 TFLOPS | overlap:  673 TFLOPS, HBM  617 GB/s, NVL 109 GB/s |   2113 us | recv_tokens: 24779 | 1.26x legacy
+```
+
 # DeepGEMM
 
 DeepGEMM is a unified, high-performance tensor core kernel library that brings together the key computation primitives of modern large language models — GEMMs (FP8, FP4, BF16), fused MoE with overlapped communication (Mega MoE), MQA scoring for the lightning indexer, HyperConnection (HC), and more — into a single, cohesive CUDA codebase. All kernels are compiled at runtime via a lightweight Just-In-Time (JIT) module, requiring no CUDA compilation during installation.

@@ -39,6 +39,7 @@ DECL_LAZY_CUDA_DRIVER_FUNCTION(cuFuncSetAttribute);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleLoad);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleUnload);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleGetFunction);
+DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleGetGlobal);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryLoadFromFile);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryUnload);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuKernelGetFunction);
@@ -128,6 +129,7 @@ using LaunchAttrHandle = CUlaunchAttribute;
     #define DG_JIT_USE_LIBRARY_ENUM_KERNELS
     DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryGetKernelCount);
     DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryEnumerateKernels);
+    DECL_LAZY_CUDA_DRIVER_FUNCTION(cuLibraryGetGlobal);
     using LibraryHandle = CUlibrary;
 #else
     using LibraryHandle = CUmodule;
@@ -221,5 +223,17 @@ static auto launch_kernel(const KernelHandle& kernel, const LaunchConfigHandle& 
     return lazy_cuLaunchKernelEx(&config, kernel, ptr_args, nullptr);
 }
 #endif
+
+// Retrieve a device global variable from a loaded library/module.
+// Returns the device pointer and size. Works across both CUlibrary and CUmodule paths.
+static bool get_global_symbol(const LibraryHandle& library, const char* name,
+                              CUdeviceptr* dptr, size_t* size) {
+#ifdef DG_JIT_USE_LIBRARY_ENUM_KERNELS
+    auto err = lazy_cuLibraryGetGlobal(dptr, size, library, name);
+#else
+    auto err = lazy_cuModuleGetGlobal(dptr, size, library, name);
+#endif
+    return err == CUDA_SUCCESS;
+}
 
 } // namespace deep_gemm
